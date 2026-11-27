@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+
+# 运行时自动生成的资产与实验产物
+models/
+data/
+workloads/*.jsonl
+workloads/*.meta.json
+results/
+figures/
+env/snapshots/

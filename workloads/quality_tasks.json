@@ -1,0 +1,8 @@
+[
+  ["Return only the number: What is 17 plus 25?", "42"],
+  ["Return only the answer: What is the capital of France?", "Paris"],
+  ["Return only the last word in this list: apple orange pear", "pear"],
+  ["Return only the result: What is 8 multiplied by 7?", "56"],
+  ["Return only one word: What is the opposite of hot?", "cold"],
+  ["Return only the number: How many days are there in a week?", "7"]
+]
