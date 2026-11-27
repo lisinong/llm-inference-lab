@@ -2,7 +2,8 @@
 __pycache__/
 *.pyc
 .env
-
+.gitignore
+.gitattributes
 # 运行时自动生成的资产与实验产物
 models/
 data/
