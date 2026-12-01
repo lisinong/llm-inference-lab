@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # 环境快照脚本
-# 作用：采集指定虚拟环境（hf / vllm / sglang）的硬件信息、系统状态、
+# 作用：采集指定虚拟环境/conda 环境（hf / vllm / sglang）的硬件信息、系统状态、
 #       pip freeze 依赖清单、PyTorch/CUDA/BF16 支持情况及引擎 CLI 帮助文档，
 #       输出到 env/snapshots/<UTC时间>-<engine>/，确保实验可复现、可审计。
 # 用法：bash scripts/snapshot_env.sh <hf|vllm|sglang>
 # 可选环境变量：
-#   ENV_ROOT=.venv               环境根目录（默认 .venv；也可设 LAB_ENV_ROOT）
 #   LAB_HF_BIN / LAB_VLLM_BIN / LAB_SGLANG_BIN  显式指定对应环境的 bin 目录
+#   ENV_ROOT / LAB_ENV_ROOT                     环境根目录（若使用路径模式）
+#   CONDA_ENV_PREFIX=lab-                       按名称查找 conda 环境的前缀
 # ==============================================================================
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,17 +16,56 @@ cd "$(dirname "$0")/.."
 engine=${1:?Use hf, vllm or sglang}
 case "$engine" in hf|vllm|sglang) ;; *) exit 2;; esac
 
-ENV_ROOT=${ENV_ROOT:-${LAB_ENV_ROOT:-.venv}}
+ENV_ROOT=${ENV_ROOT:-${LAB_ENV_ROOT:-}}
+CONDA_ENV_PREFIX=${CONDA_ENV_PREFIX:-lab-}
+
+find_conda_bin() {
+  local name=$1
+  local prefix=""
+  if [[ -n "${CONDA_PREFIX:-}" ]]; then
+    if [[ "$(basename "$CONDA_PREFIX")" == "$name" && -x "$CONDA_PREFIX/bin/python" ]]; then
+      printf '%s\n' "$CONDA_PREFIX/bin"; return 0
+    elif [[ -x "$(dirname "$CONDA_PREFIX")/$name/bin/python" ]]; then
+      printf '%s\n' "$(dirname "$CONDA_PREFIX")/$name/bin"; return 0
+    elif [[ -x "$CONDA_PREFIX/envs/$name/bin/python" ]]; then
+      printf '%s\n' "$CONDA_PREFIX/envs/$name/bin"; return 0
+    fi
+  fi
+  if command -v conda >/dev/null 2>&1; then
+    prefix=$(conda run -n "$name" python -c 'import sys; print(sys.prefix)' 2>/dev/null || true)
+    if [[ -n "$prefix" && -x "$prefix/bin/python" ]]; then
+      printf '%s\n' "$prefix/bin"; return 0
+    fi
+  fi
+  return 1
+}
+
 resolve_bin() {
   local target=$1
   local var="LAB_${target^^}_BIN"
   if [[ -n "${!var:-}" ]]; then
-    printf '%s\n' "${!var}"
-  elif [[ "$target" == "hf" && ! -x "$ENV_ROOT/hf/bin/python" ]]; then
-    resolve_bin vllm
-  else
-    printf '%s\n' "$ENV_ROOT/$target/bin"
+    printf '%s\n' "${!var}"; return 0
   fi
+  if [[ -n "$ENV_ROOT" ]]; then
+    if [[ -x "$ENV_ROOT/$target/bin/python" ]]; then
+      printf '%s\n' "$ENV_ROOT/$target/bin"; return 0
+    elif [[ "$target" == "hf" ]]; then
+      resolve_bin vllm; return 0
+    fi
+    printf '%s\n' "$ENV_ROOT/$target/bin"; return 0
+  fi
+  local env_var="LAB_${target^^}_ENV"
+  local env_name="${!env_var:-${CONDA_ENV_PREFIX}${target}}"
+  if find_conda_bin "$env_name"; then
+    return 0
+  fi
+  if [[ -x ".venv/$target/bin/python" ]]; then
+    printf '%s\n' ".venv/$target/bin"; return 0
+  fi
+  if [[ "$target" == "hf" ]]; then
+    resolve_bin vllm; return 0
+  fi
+  printf '%s\n' ".venv/$target/bin"
 }
 
 bin_dir=$(resolve_bin "$engine")

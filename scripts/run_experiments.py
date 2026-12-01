@@ -35,22 +35,56 @@ SUITES = ("smoke", "quality", "p1-core", "p1-length", "p1-mixed", "p1-rate", "p1
           "p2-validate", "p2-quant")
 
 
+def _find_conda_bin(env_name):
+    """在常见 conda 目录中查找名为 env_name 的环境 bin 目录，找不到返回 None。"""
+    candidates = []
+    conda_prefix = os.environ.get("CONDA_PREFIX")
+    if conda_prefix:
+        prefix = Path(conda_prefix)
+        if prefix.name == env_name:
+            candidates.append(prefix / "bin")
+        candidates.append(prefix.parent / env_name / "bin")
+        candidates.append(prefix / "envs" / env_name / "bin")
+    conda_exe = os.environ.get("CONDA_EXE")
+    if conda_exe:
+        exe = Path(conda_exe).resolve()
+        if len(exe.parents) >= 2:
+            candidates.append(exe.parents[1] / "envs" / env_name / "bin")
+    candidates.append(Path.home() / ".conda" / "envs" / env_name / "bin")
+    for path in candidates:
+        if path.is_dir():
+            return path
+    return None
+
+
 def engine_bin_dir(engine):
-    """解析指定推理引擎对应虚拟环境/conda 环境的 bin 目录。
+    """解析指定推理引擎对应 conda/虚拟环境的 bin 目录。
 
     优先级：
-    1. 环境变量 LAB_<ENGINE>_BIN（如 LAB_VLLM_BIN=/root/autodl-tmp/envs/vllm/bin）
-    2. 环境变量 LAB_ENV_ROOT（默认项目内 .venv）下的 <engine>/bin
-    3. 当 engine == 'hf' 且独立 hf 环境不存在时，默认复用 vllm 环境（hf 与 vllm 合并方案）
+    1. 环境变量 LAB_<ENGINE>_BIN（如 LAB_VLLM_BIN=/root/autodl-tmp/conda/envs/lab-vllm/bin）
+    2. 环境变量 LAB_ENV_ROOT（如 /root/autodl-tmp/lab-envs）下的 <engine>/bin
+    3. 同名 conda 环境（默认 lab-vllm / lab-sglang，可通过 LAB_<ENGINE>_ENV 或 CONDA_ENV_PREFIX 覆盖）
+    4. 项目内 .venv/<engine>/bin
+    注：当 engine == 'hf' 且独立 hf 环境不存在时，默认复用 vllm 环境（hf 与 vllm 合并方案）。
     """
     override = os.environ.get(f"LAB_{engine.upper()}_BIN")
     if override:
         return Path(override)
-    env_root = Path(os.environ.get("LAB_ENV_ROOT") or (ROOT / ".venv"))
-    candidate = env_root / engine / "bin"
-    if engine == "hf" and not candidate.is_dir():
+    env_root = os.environ.get("LAB_ENV_ROOT")
+    if env_root:
+        candidate = Path(env_root) / engine / "bin"
+        if engine == "hf" and not candidate.is_dir():
+            return engine_bin_dir("vllm")
+        return candidate
+    prefix = os.environ.get("CONDA_ENV_PREFIX", "lab-")
+    env_name = os.environ.get(f"LAB_{engine.upper()}_ENV", f"{prefix}{engine}")
+    conda_bin = _find_conda_bin(env_name)
+    if conda_bin is not None:
+        return conda_bin
+    venv_bin = ROOT / ".venv" / engine / "bin"
+    if engine == "hf" and not venv_bin.is_dir():
         return engine_bin_dir("vllm")
-    return candidate
+    return venv_bin
 
 
 def server_command(engine, model, port, case):

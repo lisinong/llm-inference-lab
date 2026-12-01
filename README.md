@@ -76,67 +76,57 @@ llm-inference-lab/
 2. 已安装 Python 3.12（含 `venv` 模块）并预留充足磁盘空间；
 3. 如需访问代理或 HF 镜像，提前配置好环境变量（注意：所有推理服务仅监听 `127.0.0.1`，如需本机调试可用 `ssh -L 8000:127.0.0.1:8000 SERVER` 转发）。
 
-### Step 1：安装两套独立环境（`vllm` 合并 `hf` + `sglang`）
+### Step 1：创建两套独立的 conda 环境（`lab-vllm` 合并 `hf` + `lab-sglang`）
 
-为节省磁盘空间（避免 30G 系统盘爆满），**默认将 `hf` 与 `vllm` 合并为 1 套环境**（两者均使用 `torch==2.9.0+cu128`），仅保留 `vllm` 与 `sglang` 两套环境；且 `setup_env.sh` 默认关闭 pip 缓存（`PIP_NO_CACHE_DIR=1`）并将临时解压目录放在 `ENV_ROOT/.tmp`，不占用系统盘 `/tmp`。
+为节省磁盘空间（避免 30G 系统盘爆满），**默认将 `hf` 与 `vllm` 合并为 1 个 conda 环境（`lab-vllm`）**，仅创建 `lab-vllm` 与 `lab-sglang` 两个 conda 环境；且 `setup_env.sh` 默认关闭 pip 缓存（`PIP_NO_CACHE_DIR=1`）、自动清理 conda 下载包缓存、并将 pip 临时解压目录放到环境所在磁盘，不占用系统盘 `/tmp`。
 
 **版本规划**（依赖清单见 `env/` 目录）：
 
-| 环境 | 依赖文件 | 关键版本 | PyTorch 来源 |
+| conda 环境 | 依赖文件 | 关键版本 | PyTorch 来源 |
 | --- | --- | --- | --- |
-| `vllm`（含 `hf` 基线 + 客户端/分析工具） | `env/vllm.txt` | vLLM 0.11.2 + Transformers / FastAPI / Matplotlib | 由 vLLM 依赖钉定（2.9.0） |
-| `sglang` | `env/sglang.txt` | SGLang 0.5.6.post2 | 由 SGLang 依赖钉定（目前 2.9.1） |
+| `lab-vllm`（含 `hf` 基线 + 客户端/分析工具） | `env/vllm.txt` | vLLM 0.11.2 + Transformers / FastAPI / Matplotlib | 由 vLLM 依赖钉定（2.9.0） |
+| `lab-sglang` | `env/sglang.txt` | SGLang 0.5.6.post2 | 由 SGLang 依赖钉定（目前 2.9.1） |
 
 - **统一项**：Python 3.12、CUDA 12.8（`cu128` wheel，自带 CUDA runtime，服务器只需驱动支持 CUDA 12.8，约 570 及以上，无需安装 CUDA Toolkit）。
-- **不能统一项**：vLLM（`2.9.0`）与 SGLang（`2.9.1`）钉定的 torch 补丁版本不同，因此仍需保持两套隔离环境。请勿手动指定它们的 torch。
-- 运行 `run_experiments.py`、`prepare_workloads.py`、`analyze.py` 以及 `--engine hf` 时，默认均使用 `vllm` 环境的 Python（若单独安装了 `.venv/hf` 或设置了 `LAB_HF_BIN`，仍会自动优先使用）。
+- **不能统一项**：vLLM（`2.9.0`）与 SGLang（`2.9.1`）钉定的 torch 补丁版本不同，因此仍需保持两个独立的 conda 环境。请勿手动指定它们的 torch。
+- 激活 `lab-vllm` 后运行 `run_experiments.py`、`prepare_workloads.py`、`analyze.py` 即可驱动全部三套引擎：`hf` 与 `vllm` 自动使用 `lab-vllm`，`sglang` 自动定位同级 `lab-sglang`。
 
-**推荐（服务器系统盘仅 30G、有数据盘如 `/root/autodl-tmp` 时）**：将仓库、环境与缓存全部放到数据盘：
+**推荐安装步骤（若系统盘仅 30G，先把 conda 目录与 HF 缓存指到数据盘，如 `/root/autodl-tmp`）**：
 
 ```bash
-# 1) 将缓存与环境根目录指向数据盘（按服务器实际数据盘路径修改）
-export LAB_ENV_ROOT=/root/autodl-tmp/lab-envs
-export ENV_ROOT="$LAB_ENV_ROOT"
+# 1) 让 conda 把新环境和包缓存建在数据盘，HF 缓存也放数据盘（按服务器实际数据盘路径修改）
+conda config --prepend envs_dirs /root/autodl-tmp/conda/envs
+conda config --prepend pkgs_dirs /root/autodl-tmp/conda/pkgs
 export HF_HOME=/root/autodl-tmp/hf-cache
 
-# 2) 使用 conda 在数据盘创建两套隔离环境（也可去掉 ENV_BACKEND=conda 改用 venv）
-ENV_BACKEND=conda bash scripts/setup_env.sh vllm sglang
+# 2) 一键创建两个 conda 环境（lab-vllm 和 lab-sglang）并安装各自依赖
+bash scripts/setup_env.sh
+
+# 3) 激活主环境（后续所有命令直接用 python 运行即可）
+conda activate lab-vllm
 ```
 
-**若仓库本身已在数据盘且使用系统 Python 3.12（venv 方式）**：
-
-```bash
-bash scripts/setup_env.sh vllm sglang
-```
-
-**复用已有 conda 环境（不重新安装）**：若你已在服务器上用 conda 建好了 `vllm` / `sglang` 环境，只需指定它们的 `bin` 目录即可运行所有实验脚本：
-
-```bash
-export LAB_VLLM_BIN=/path/to/conda/envs/vllm/bin
-export LAB_SGLANG_BIN=/path/to/conda/envs/sglang/bin
-# hf 默认自动复用 LAB_VLLM_BIN；如有独立 hf 环境可额外设 LAB_HF_BIN
-```
-
-**可选环境变量**：`ENV_ROOT` / `LAB_ENV_ROOT`（环境根目录，默认 `.venv`）、`ENV_BACKEND`（`venv` 或 `conda`）、`PYTHON`（venv 模式下指定 Python 3.12 解释器）、`TORCH_INDEX`（PyTorch wheel 源，默认 `https://download.pytorch.org/whl/cu128`，可换国内镜像）。
+> 也可以用路径模式把两个 conda 环境建到指定目录：`ENV_ROOT=/root/autodl-tmp/lab-envs bash scripts/setup_env.sh`（运行时设置 `export LAB_ENV_ROOT=/root/autodl-tmp/lab-envs`）。  
+> 如需自定义已有 conda 环境名或路径，可通过环境变量覆盖：`LAB_VLLM_ENV` / `LAB_SGLANG_ENV`（按名）或 `LAB_VLLM_BIN` / `LAB_SGLANG_BIN`（按 `bin` 路径）。
 
 **安装后检查 GPU 版 PyTorch**：
 
 ```bash
-ENV_ROOT=${LAB_ENV_ROOT:-.venv}
-for e in vllm sglang; do
-  "$ENV_ROOT/$e/bin/python" -c "import torch; print('$e', torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+for e in lab-vllm lab-sglang; do
+  conda run -n "$e" python -c "import torch; print('$e', torch.__version__, torch.version.cuda, torch.cuda.is_available())"
 done
-# 期望输出形如：vllm 2.9.0+cu128 12.8 True
+# 期望输出形如：lab-vllm 2.9.0+cu128 12.8 True
 ```
 
 - 锁定直接版本：**vLLM `0.11.2`**（合并承担 `hf` 基线与客户端工具）、**SGLang `0.5.6.post2`**。
 - 安装完成后会自动将 `pip freeze`、CUDA runtime 与 CLI 帮助写入 `env/snapshots/`；如需重装，请保留对应机器成功安装后的 freeze 快照。
-- SGLang 首次启动可能触发后端算子（flashinfer）编译，如遇超时可通过 `--startup-timeout` 调大；若报找不到 `nvcc`，需安装 CUDA Toolkit 12.8（或 `conda install cuda-nvcc`）。
+- SGLang 首次启动可能触发后端算子（flashinfer）编译，如遇超时可通过 `--startup-timeout` 调大；若报找不到 `nvcc`，需安装 CUDA Toolkit 12.8（或 `conda install -n lab-sglang cuda-nvcc`）。
 
 ### Step 2：下载冒烟模型（0.6B）与 WikiText-103 语料
 
 ```bash
-PY=${LAB_VLLM_BIN:-${LAB_ENV_ROOT:-.venv}/vllm/bin}/python
+# 已执行 conda activate lab-vllm 时，直接 PY=python 即可
+PY=python
 $PY scripts/download_assets.py --model 0.6B --dataset
 
 # 辅助函数：根据 asset.json 解析资产的实际快照绝对路径

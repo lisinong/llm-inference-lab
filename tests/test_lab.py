@@ -79,6 +79,16 @@ class Contracts(unittest.TestCase):
                 # standalone hf bin is used when present
                 (env_root / "hf" / "bin").mkdir(parents=True)
                 self.assertEqual(env_root / "hf" / "bin", engine_bin_dir("hf"))
+            # named conda environments discovered via CONDA_PREFIX
+            conda_envs = Path(tmp) / "conda" / "envs"
+            (conda_envs / "lab-vllm" / "bin").mkdir(parents=True)
+            (conda_envs / "lab-sglang" / "bin").mkdir(parents=True)
+            with patch.dict(os.environ, {"CONDA_PREFIX": str(conda_envs / "lab-vllm")}, clear=False):
+                for key in ("LAB_ENV_ROOT", "LAB_HF_BIN", "LAB_VLLM_BIN", "LAB_SGLANG_BIN"):
+                    os.environ.pop(key, None)
+                self.assertEqual(conda_envs / "lab-vllm" / "bin", engine_bin_dir("vllm"))
+                self.assertEqual(conda_envs / "lab-vllm" / "bin", engine_bin_dir("hf"))
+                self.assertEqual(conda_envs / "lab-sglang" / "bin", engine_bin_dir("sglang"))
 
     def test_success_failure_and_goodput_have_different_denominators(self):
         good = example_result()
