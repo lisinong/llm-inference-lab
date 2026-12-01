@@ -1,0 +1,3 @@
+# vLLM 环境：torch / torchvision / xformers / flashinfer / transformers 等均由 vllm 自身依赖钉死，
+# 不要在此手动指定 torch，否则容易与 vllm 的二进制算子 ABI 不一致。
+vllm==0.11.2

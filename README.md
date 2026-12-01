@@ -25,7 +25,9 @@
 llm-inference-lab/
 ├── README.md                  # 本文档：实验指南与命令手册
 ├── env/
-│   └── hf.txt                 # HF 基线环境依赖清单（由 setup_env.sh 安装）
+│   ├── hf.txt                 # HF 基线/客户端环境依赖清单
+│   ├── vllm.txt               # vLLM 环境依赖清单
+│   └── sglang.txt             # SGLang 环境依赖清单
 ├── workloads/
 │   └── quality_tasks.json     # 固定质量校验题集（6 道精确匹配题）
 ├── scripts/                   # 全部自动化脚本（均含中文注释）
@@ -76,13 +78,47 @@ llm-inference-lab/
 
 ### Step 1：安装三套独立虚拟环境
 
+**版本规划**（依赖清单见 `env/` 目录）：
+
+| 环境 | 依赖文件 | 关键版本 | PyTorch 来源 |
+| --- | --- | --- | --- |
+| `hf`（基线 + 客户端/分析工具） | `env/hf.txt` | Transformers 4.57.1 | 脚本单独安装 `torch==2.9.0`（cu128） |
+| `vllm` | `env/vllm.txt` | vLLM 0.11.2 | 由 vLLM 依赖钉定（2.9.0） |
+| `sglang` | `env/sglang.txt` | SGLang 0.5.6.post2 | 由 SGLang 依赖钉定（目前 2.9.1） |
+
+- **统一项**：Python 3.12、CUDA 12.8（`cu128` wheel，自带 CUDA runtime，服务器只需驱动支持 CUDA 12.8，约 570 及以上，无需安装 CUDA Toolkit）。
+- **不能统一项**：vLLM 与 SGLang 钉定的 torch 补丁版本不同，因此必须保持三个独立环境。请勿手动指定它们的 torch。
+- 运行 `run_experiments.py`、`prepare_workloads.py`、`analyze.py` 时使用 `hf` 环境的 Python。
+
+**安装（venv 方式，推荐）**：
+
 ```bash
+# 服务器已有 python3.12（含 venv 模块）时直接运行
 bash scripts/setup_env.sh hf vllm sglang
+```
+
+**若服务器使用 conda 管理 Python**：conda 仅用于提供 Python 3.12，三个实验环境仍是项目内的 `.venv/`（脚本路径固定为 `.venv/<engine>/bin/`，无需改成多个 conda 环境）。
+
+```bash
+conda create -n lab-py312 python=3.12 -y
+conda activate lab-py312
+PYTHON=$(which python) bash scripts/setup_env.sh hf vllm sglang
+```
+
+**可选环境变量**：`PYTHON`（指定 Python 3.12 解释器）、`TORCH_INDEX`（PyTorch wheel 源，默认 `https://download.pytorch.org/whl/cu128`，可换镜像）。脚本会拒绝在已激活的 venv 中运行，并检查 Python 必须为 3.12。
+
+**安装后检查 GPU 版 PyTorch**：
+
+```bash
+for e in hf vllm sglang; do
+  .venv/$e/bin/python -c "import torch; print('$e', torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+done
+# 期望输出形如：hf 2.9.0+cu128 12.8 True
 ```
 
 - 锁定直接版本：**Transformers `4.57.1`**、**vLLM `0.11.2`**、**SGLang `0.5.6.post2`**。
 - 安装完成后会自动将 `pip freeze`、CUDA runtime 与 CLI 帮助写入 `env/snapshots/`；如需重装，请保留对应机器成功安装后的 freeze 快照。
-- SGLang 首次启动可能触发后端算子编译，如遇超时可通过 `--startup-timeout` 适当调大。
+- SGLang 首次启动可能触发后端算子（flashinfer）编译，如遇超时可通过 `--startup-timeout` 调大；若报找不到 `nvcc`，需安装 CUDA Toolkit 12.8（或 `conda install cuda-nvcc`）。
 
 ### Step 2：下载冒烟模型（0.6B）与 WikiText-103 语料
 

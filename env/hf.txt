@@ -1,3 +1,5 @@
+# HF 基线 + 客户端/分析工具环境（同时用于运行 run_experiments.py、prepare_workloads.py、analyze.py）。
+# torch 由 setup_env.sh 单独以 cu128 索引安装（torch==2.9.0，与 vLLM 保持一致）。
 transformers==4.57.1
 huggingface-hub==0.36.0
 pyarrow==22.0.0
