@@ -35,9 +35,27 @@ SUITES = ("smoke", "quality", "p1-core", "p1-length", "p1-mixed", "p1-rate", "p1
           "p2-validate", "p2-quant")
 
 
+def engine_bin_dir(engine):
+    """解析指定推理引擎对应虚拟环境/conda 环境的 bin 目录。
+
+    优先级：
+    1. 环境变量 LAB_<ENGINE>_BIN（如 LAB_VLLM_BIN=/root/autodl-tmp/envs/vllm/bin）
+    2. 环境变量 LAB_ENV_ROOT（默认项目内 .venv）下的 <engine>/bin
+    3. 当 engine == 'hf' 且独立 hf 环境不存在时，默认复用 vllm 环境（hf 与 vllm 合并方案）
+    """
+    override = os.environ.get(f"LAB_{engine.upper()}_BIN")
+    if override:
+        return Path(override)
+    env_root = Path(os.environ.get("LAB_ENV_ROOT") or (ROOT / ".venv"))
+    candidate = env_root / engine / "bin"
+    if engine == "hf" and not candidate.is_dir():
+        return engine_bin_dir("vllm")
+    return candidate
+
+
 def server_command(engine, model, port, case):
     """组装指定推理引擎（hf / vllm / sglang）的服务启动命令，固定仅监听 127.0.0.1。"""
-    bin_dir = ROOT / ".venv" / engine / "bin"
+    bin_dir = engine_bin_dir(engine)
     common = ["--host", "127.0.0.1", "--port", str(port)]
     if engine == "hf":
         cmd = [str(bin_dir / "python"), str(ROOT / "scripts/hf_server.py"), "--model", str(model),
@@ -58,7 +76,7 @@ def server_command(engine, model, port, case):
 
 def official_command(a, case, out, url):
     """组装 vLLM 官方压测命令 `vllm bench serve`（用于 p2-saturation 与 p2-rate 的官方口径对照）。"""
-    cmd = [str(ROOT / ".venv/vllm/bin/vllm"), "bench", "serve", "--backend", "vllm", "--base-url", url,
+    cmd = [str(engine_bin_dir("vllm") / "vllm"), "bench", "serve", "--backend", "vllm", "--base-url", url,
            "--endpoint", "/v1/completions", "--model", str(a.model), "--served-model-name", ALIAS,
            "--dataset-name", "random", "--random-input-len", "512", "--random-output-len", "128",
            "--random-range-ratio", "0", "--num-prompts", str(a.requests), "--seed", "42", "--temperature", "0",
@@ -141,7 +159,7 @@ def run(a, case, rep, project):
     try:
         # 1) 构造隔离环境变量，锁定单卡并强制离线模式（不访问外网）
         env = {**os.environ, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(a.gpu), "HF_HUB_OFFLINE": "1", **case.env}
-        bin_dir = ROOT / ".venv" / a.engine / "bin"
+        bin_dir = engine_bin_dir(a.engine)
         # 2) 记录当前环境的依赖锁与 GPU 静态信息
         with (out / "pip-freeze.txt").open("w", encoding="utf-8") as sink:
             subprocess.run([str(bin_dir / "python"), "-m", "pip", "freeze"], stdout=sink, check=True, timeout=60)

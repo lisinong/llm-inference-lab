@@ -1,3 +1,10 @@
-# vLLM 环境：torch / torchvision / xformers / flashinfer / transformers 等均由 vllm 自身依赖钉死，
+# vLLM + HF 基线 + 客户端/分析合并环境（默认同时承担 hf 与 vllm 两种引擎及编排/绘图工具）。
+# torch / torchvision / xformers / flashinfer / transformers 等均由 vllm 自身依赖钉死，
 # 不要在此手动指定 torch，否则容易与 vllm 的二进制算子 ABI 不一致。
 vllm==0.11.2
+# 以下补充 HF 在线服务、工作负载生成、SSE 压测客户端与绘图所需的额外包（不强行锁死 vllm 已有依赖的版本）
+matplotlib==3.10.7
+pyarrow>=17.0
+httpx>=0.27
+fastapi
+uvicorn

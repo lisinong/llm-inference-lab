@@ -1,6 +1,7 @@
 import asyncio
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -16,7 +17,7 @@ from common import dump, load_workload
 from hf_offline import kv_estimate
 from make_workload import make_rows
 from matrix import matrix
-from run_experiments import SUITES, official_command, server_command
+from run_experiments import SUITES, engine_bin_dir, official_command, server_command
 
 
 def make_rows_fixture(count=8, prefix=24, proportion=.5):
@@ -59,6 +60,25 @@ class Contracts(unittest.TestCase):
         self.assertEqual([1, 2, 4, 8, 16, 32, 64], [c.concurrency for c in matrix("p2-saturation", "vllm", [])])
         with self.assertRaises(ValueError):
             matrix("p1-cache", "hf", [])
+
+    def test_engine_bin_dir_resolution(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            env_root = Path(tmp) / "envs"
+            with patch.dict(os.environ, {"LAB_ENV_ROOT": str(env_root)}, clear=False):
+                for key in ("LAB_HF_BIN", "LAB_VLLM_BIN", "LAB_SGLANG_BIN"):
+                    os.environ.pop(key, None)
+                # hf falls back to vllm when standalone hf env does not exist
+                self.assertEqual(env_root / "vllm" / "bin", engine_bin_dir("hf"))
+                self.assertEqual(env_root / "vllm" / "bin", engine_bin_dir("vllm"))
+                self.assertEqual(env_root / "sglang" / "bin", engine_bin_dir("sglang"))
+                # explicit LAB_VLLM_BIN also applies to hf fallback
+                custom_vllm = Path(tmp) / "conda-vllm" / "bin"
+                with patch.dict(os.environ, {"LAB_VLLM_BIN": str(custom_vllm)}, clear=False):
+                    self.assertEqual(custom_vllm, engine_bin_dir("vllm"))
+                    self.assertEqual(custom_vllm, engine_bin_dir("hf"))
+                # standalone hf bin is used when present
+                (env_root / "hf" / "bin").mkdir(parents=True)
+                self.assertEqual(env_root / "hf" / "bin", engine_bin_dir("hf"))
 
     def test_success_failure_and_goodput_have_different_denominators(self):
         good = example_result()
