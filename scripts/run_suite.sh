@@ -41,10 +41,11 @@ fi
 SUITE="$1"
 shift
 
-# 自动探测环境路径：保留 /hy-tmp/lab-envs 默认兼容，同时兼容已激活的 conda 环境或自定义变量
-if [[ -z "${LAB_ENV_ROOT:-}" && -d "/hy-tmp/lab-envs" ]]; then
-    export LAB_ENV_ROOT="/hy-tmp/lab-envs"
-fi
+# 自动探测环境路径：
+# 优先级：1) 显式设置的 LAB_VLLM_BIN / LAB_ENV_ROOT
+#         2) 有名 conda 环境 lab-vllm（CONDA_PREFIX / conda base / /usr/local/miniconda3）
+#         3) 旧路径模式 /hy-tmp/lab-envs
+#         4) 当前 PATH 中的 python
 if [[ -n "${LAB_ENV_ROOT:-}" ]]; then
     export LAB_VLLM_BIN="${LAB_VLLM_BIN:-$LAB_ENV_ROOT/vllm/bin}"
     export LAB_SGLANG_BIN="${LAB_SGLANG_BIN:-$LAB_ENV_ROOT/sglang/bin}"
@@ -53,6 +54,16 @@ fi
 
 if [[ -z "${PY:-}" ]]; then
     if [[ -n "${LAB_VLLM_BIN:-}" && -x "$LAB_VLLM_BIN/python" ]]; then
+        PY="$LAB_VLLM_BIN/python"
+    elif [[ -n "${CONDA_PREFIX:-}" && "$(basename "$CONDA_PREFIX")" == "lab-vllm" && -x "$CONDA_PREFIX/bin/python" ]]; then
+        PY="$CONDA_PREFIX/bin/python"
+    elif [[ -x "/usr/local/miniconda3/envs/lab-vllm/bin/python" ]]; then
+        PY="/usr/local/miniconda3/envs/lab-vllm/bin/python"
+    elif [[ -x "/hy-tmp/lab-envs/vllm/bin/python" ]]; then
+        export LAB_ENV_ROOT="/hy-tmp/lab-envs"
+        export LAB_VLLM_BIN="$LAB_ENV_ROOT/vllm/bin"
+        export LAB_SGLANG_BIN="$LAB_ENV_ROOT/sglang/bin"
+        export LAB_HF_BIN="$LAB_VLLM_BIN"
         PY="$LAB_VLLM_BIN/python"
     else
         PY="python"
