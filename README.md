@@ -47,6 +47,7 @@ llm-inference-lab/
 > - `workloads/<model>/`：按模型 tokenizer 生成的确定性 JSONL 工作负载与 `.meta.json`
 > - `results/project{1,2}/raw/<run_id>/`：每次独立运行的原始证据（`manifest.json`、`server.log`、`gpu.csv`、`requests.jsonl`、Prometheus 采样等）
 > - `results/summaries/`、`figures/`：汇总表（`runs.csv`、`offline.csv`）与自动绘制的 PNG 曲线图
+> - `logs/`：`run_suite.sh` 自动落盘的套件运行日志（`SAVE_LOG=0` 可关闭）
 
 ### 2. `scripts/` 脚本速查
 
@@ -57,11 +58,12 @@ llm-inference-lab/
 | | `download_assets.py` | 下载 Qwen3 模型（或量化模型）及 WikiText-103 语料，并写入 `asset.json` 锁定 commit SHA |
 | **负载生成** | `make_workload.py` | 基于目标模型 tokenizer 生成单份精确 token 长度的 JSONL 请求集（支持共享前缀与泊松到达） |
 | | `prepare_workloads.py` | 批量调用 `make_workload.py`，一次性生成两项实验所需的全套标准工作负载 |
-| **实验执行** | `run_experiments.py` | **核心编排入口**：自动完成「起服务 → 预热 → 监控 GPU/Prometheus → 压测 → 停服务 → 存证」 |
+| **实验执行** | `run_experiments.py` | **核心编排入口**：自动完成「起服务 → 预热 → 监控 GPU/Prometheus → 压测 → 停服务 → 存证」，内置阶段日志、请求级进度条、整体 ETA 预估与 `--no-progress` 开关 |
+| | `run_suite.sh` | **统一套件启动脚本**：按套件自动选择引擎（`p1-*` 三框架 / `p1-cache` 双框架 / `p2-*` 仅 vLLM）、默认超时与日志落盘，支持环境变量覆盖与参数透传 |
 | | `matrix.py` | 实验矩阵定义：将各个套件名（如 `p1-core`、`p2-scheduler`）展开为具体运行配置（`Case`） |
 | | `bench_client.py` | 统一 OpenAI `/v1/completions` SSE 压测客户端（支持 `closed` / `rate` / `trace` 三种模式） |
 | | `hf_server.py` | Transformers 单卡 FIFO 串行在线服务（FastAPI + SSE），作为项目一在线对照组 |
-| | `hf_offline.py` | 项目一 `P1-01` 离线固定批处理（batch 1/4/8/16）与 KV Cache 开关/显存探针 |
+| | `hf_offline.py` | 项目一 `P1-01` 离线固定批处理（batch 1/4/8/16）与 KV Cache 开关/显存探针（支持 `tqdm` 进度条与 `--no-progress`） |
 | | `quality.py` | 固定题集质量校验脚本（关闭思考模式、自然停止、精确匹配判分） |
 | **分析与基础** | `analyze.py` | 汇总 `results/*/raw/*` 生成 `runs.csv`、`offline.csv` 及 `figures/*.png` 对比曲线 |
 | | `triton_vector_add.py` | Triton 向量加法小练习：校验正确性并测算 GPU 有效显存带宽 |
@@ -191,25 +193,56 @@ $PY scripts/prepare_workloads.py --model "$MODEL" --dataset "$DATA" \
 
 ### 2. 常用执行命令
 
+#### 方式 A：使用批处理脚本（推荐，自动选引擎并保存日志到 `logs/`）
+
+`scripts/run_suite.sh` 会自动探测环境与 `asset.json` 模型路径、按套件选择适用引擎与超时（如 `p1-length` 默认 `--run-timeout 3600` 防止 HF 跑长输出超时、`p1-cache` 自动仅跑 `vllm sglang`），并将输出实时写入 `logs/<suite>-<timestamp>.log`：
+
 ```bash
-# 1) P1-01：HF 离线固定 batch 与 KV Cache 探针
+# 1) P1-01：HF 离线固定 batch 与 KV Cache 探针（默认带 tqdm 进度条，可用 --no-progress 关闭）
 CUDA_VISIBLE_DEVICES=0 $PY scripts/hf_offline.py --model "$MODEL" \
   --workload "$WL/i128-o128.jsonl" \
   --output "results/project1/raw/offline-$(date -u +%Y%m%dT%H%M%S%N)"
 
-# 2) P1-02 核心并发对比（将 p1-core 替换为 p1-length / p1-mixed / p1-cache 等即可运行其他套件）
+# 2) P1-02 A/B：核心并发对比
+bash scripts/run_suite.sh p1-core
+# 若某一引擎已跑完，可通过 ENGINES 跳过继续跑剩余引擎：
+ENGINES="vllm sglang" bash scripts/run_suite.sh p1-core
+
+# 3) 单独运行其他项目一套件
+bash scripts/run_suite.sh p1-length
+bash scripts/run_suite.sh p1-mixed
+bash scripts/run_suite.sh p1-rate --rps 1 2 4
+bash scripts/run_suite.sh p1-cache
+bash scripts/run_suite.sh p1-4b        # 需先下载 4B 模型并生成 workloads/qwen3-4b
+
+# 4) 顺序串跑多个套件（单卡需串行，不可并行）
+for s in p1-core p1-length p1-mixed p1-cache; do
+  bash scripts/run_suite.sh "$s" || break
+done
+```
+
+> **常用环境变量覆盖**（适用于 `run_suite.sh`）：
+> - `ENGINES="hf vllm sglang"`：自定义要跑的引擎列表（适合断点续跑）。
+> - `REQUESTS=200` / `REPEATS=3` / `RUN_TIMEOUT=1800`：覆盖请求条数、重复次数或单次压测超时（秒）。
+> - `MODEL=...` / `WL=...`：显式指定模型快照与工作负载目录。
+> - `SAVE_LOG=0` / `LOG_DIR=logs`：控制是否自动落盘日志与日志目录；后台重定向运行时建议附加 `--no-progress` 或直接依赖内置日志落盘。
+
+#### 方式 B：直接调用 `scripts/run_experiments.py`
+
+```bash
+# 核心并发对比（将 p1-core 替换为 p1-length / p1-mixed / p1-cache 等即可运行其他套件）
 for engine in hf vllm sglang; do
   $PY scripts/run_experiments.py p1-core --engine "$engine" --model "$MODEL" \
     --workloads "$WL" --requests 200 --repeats 3 || break
 done
 
-# 3) P1-02 F：按到达率压测（需加 --rps）
+# 按到达率压测（需加 --rps）
 for engine in hf vllm sglang; do
   $PY scripts/run_experiments.py p1-rate --engine "$engine" --model "$MODEL" \
     --workloads "$WL" --requests 200 --repeats 3 --rps 1 2 4 || break
 done
 
-# 4) P1-03：前缀缓存对比（仅 vllm 与 sglang）
+# 前缀缓存对比（仅 vllm 与 sglang）
 for engine in vllm sglang; do
   $PY scripts/run_experiments.py p1-cache --engine "$engine" --model "$MODEL" \
     --workloads "$WL" --requests 200 --repeats 3 || break
@@ -217,6 +250,7 @@ done
 ```
 
 > **说明**：
+> - `run_experiments.py` 默认输出阶段状态（`[Preflight]` / `[Startup]` / `[Ready]` / `[warmup]` / `[Measurement]` / `[Cleanup]`）、每 2 秒刷新的请求进度条以及整体套件进度条与 `ETA`；如需精简日志可传 `--no-progress`。
 > - `hf` 在线基线（`hf_server.py`）仅含 1 个 GPU worker，串行执行 `generate()`，用于凸显现代引擎 Continuous Batching 的收益。
 > - `p1-4b` 复验时，需先执行 `$PY scripts/download_assets.py --model 4B` 并重新调用 `prepare_workloads.py` 生成匹配 4B tokenizer 的负载。
 > - `quality` 套件可随时对任意已安装引擎单独执行；功能通过与题目答对率分别记录。
@@ -241,18 +275,20 @@ done
 
 ### 2. 常用执行命令
 
-```bash
-# 1) P2-01：饱和点扫描（官方 vllm bench serve）
-$PY scripts/run_experiments.py p2-saturation --engine vllm --model "$MODEL" \
-  --workloads "$WL" --requests 100 --repeats 1
+同样可直接通过 `scripts/run_suite.sh` 执行（`p2-*` 会自动仅运行 `--engine vllm` 并自动保存日志到 `logs/`），或直接调用 `scripts/run_experiments.py`：
 
-# 2) P2-04：调度器参数扫描（允许个别组合失败后继续）
-$PY scripts/run_experiments.py p2-scheduler --engine vllm --model "$MODEL" \
-  --workloads "$WL" --requests 200 --repeats 3 --continue-on-failure
+```bash
+# 1) P2-01：饱和点扫描（官方 vllm bench serve，默认 requests=100, repeats=1）
+bash scripts/run_suite.sh p2-saturation
+
+# 2) P2-02 / P2-03 / P2-04 / P2-05：显存、前缀、调度器、执行模式扫描（支持透传额外参数）
+bash scripts/run_suite.sh p2-kv --continue-on-failure
+bash scripts/run_suite.sh p2-prefix
+bash scripts/run_suite.sh p2-scheduler --continue-on-failure
+bash scripts/run_suite.sh p2-execution
 
 # 3) P2-07：独立 test 集复验（--tuned 参数按实际调优结果填写，此处仅为示例）
-$PY scripts/run_experiments.py p2-validate --engine vllm --model "$MODEL" \
-  --workloads "$WL" --requests 200 --repeats 3 \
+bash scripts/run_suite.sh p2-validate \
   --ttft-slo 1000 --tpot-slo 80 \
   --tuned=--max-num-seqs=32 \
   --tuned=--max-num-batched-tokens=2048
@@ -301,4 +337,7 @@ python -m unittest discover -s tests -v
 
 # 预检实验矩阵命令（不实际拉起服务）
 python scripts/run_experiments.py p2-scheduler --engine vllm --model . --workloads . --dry-run
+
+# 在 Linux / Git Bash 下预检批处理脚本（不拉起服务、不生成日志文件）
+bash scripts/run_suite.sh p1-core --dry-run
 ```
