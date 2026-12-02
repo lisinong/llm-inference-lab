@@ -170,6 +170,51 @@ def stop(proc, graceful_signal=signal.SIGTERM):
     proc.wait()
 
 
+def progress_log(a, message):
+    """进度日志不参与 SSE 请求处理；可通过 --no-progress 关闭。"""
+    if not a.no_progress:
+        print(message, flush=True)
+
+
+def watch_requests(path, total, done):
+    """独立线程增量读取已落盘的 JSONL，不改动压测客户端的计时和调度。"""
+    completed = errors = mismatches = 0
+    offset = 0
+    pending = b""
+    started = time.monotonic()
+    def refresh():
+        nonlocal completed, errors, mismatches, offset, pending
+        try:
+            with path.open("rb") as f:
+                f.seek(offset)
+                data = f.read()
+                offset = f.tell()
+        except FileNotFoundError:
+            return
+        lines = (pending + data).split(b"\n")
+        pending = lines.pop()
+        for line in lines:
+            if line:
+                row = json.loads(line)
+                completed += 1
+                errors += row.get("error") is not None
+                mismatches += bool(row.get("length_mismatch"))
+    def report():
+        elapsed = time.monotonic() - started
+        filled = min(24, int(24 * completed / total)) if total else 0
+        bar = "#" * filled + "-" * (24 - filled)
+        print(f"  Requests [{bar}] {completed}/{total} "
+              f"errors={errors} mismatches={mismatches} elapsed={elapsed:.1f}s", flush=True)
+    try:
+        while not done.wait(2):
+            refresh()
+            report()
+        refresh()
+        report()
+    except (OSError, ValueError) as exc:
+        print(f"  Progress monitor unavailable: {exc}", file=sys.stderr, flush=True)
+
+
 def run(a, case, rep, project):
     """执行单次隔离实验（对应 1 个 Case × 1 次 repeat），返回该次运行是否完全通过（status == 'ok'）。"""
     now = datetime.now(timezone.utc)
@@ -190,6 +235,7 @@ def run(a, case, rep, project):
     dump(out / "manifest.json", manifest)
     server = monitor = sampler = None
     sampling_done = threading.Event()
+    progress_log(a, f"  [Preflight] {out}")
     try:
         # 1) 构造隔离环境变量，锁定单卡并强制离线模式（不访问外网）
         env = {**os.environ, "CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(a.gpu), "HF_HUB_OFFLINE": "1", **case.env}
@@ -233,19 +279,23 @@ def run(a, case, rep, project):
         if pids:
             raise RuntimeError(f"GPU {a.gpu} already has compute processes: {', '.join(pids)}")
         with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind(("127.0.0.1", a.port))
         # 5) 启动 200ms 周期的 nvidia-smi 监控与推理服务进程
         with (out / "gpu.csv").open("w", encoding="utf-8") as gpu, (out / "server.log").open("w", encoding="utf-8") as log:
             monitor = subprocess.Popen(["nvidia-smi", "-i", str(a.gpu),
                 "--query-gpu=timestamp,index,name,utilization.gpu,memory.used,temperature.gpu,power.draw,clocks.sm",
                 "--format=csv,noheader,nounits", "-lms", "200"], stdout=gpu, stderr=log, start_new_session=True)
+            progress_log(a, "  [Startup] Loading inference server...")
             started = time.monotonic()
             server = subprocess.Popen(server_cmd, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
             wait_ready(server, url, a.startup_timeout)
             manifest["startup_s"] = time.monotonic() - started
+            progress_log(a, f"  [Ready] startup={manifest['startup_s']:.1f}s")
             # 6) 先执行短请求 warmup；若是热缓存对照（case.hot），再额外发 1 条共享前缀请求预热缓存
             for label, inputs in [("warmup", warmup)] + ([("preheat", [next(r for r in rows if r["shared_prefix"])])]
                                                        if case.hot else []):
+                progress_log(a, f"  [{label}] {len(inputs)} requests")
                 result = asyncio.run(benchmark(inputs, out / f"{label}.jsonl", url, 1, "closed"))
                 if result["errors"] or result["mismatches"]:
                     raise RuntimeError(f"{label} protocol failed: {result}")
@@ -263,11 +313,13 @@ def run(a, case, rep, project):
                             "vllm:num_requests_running", "sglang:token_usage", "sglang:num_queue_reqs"))]
                         sink.write(json.dumps({"utc": datetime.now(timezone.utc).isoformat(), "gauges": gauges}) + "\n")
             sampler = threading.Thread(target=sample_metrics, daemon=True)
+            progress_log(a, "  [Measurement] Starting benchmark...")
             manifest["measurement_start_local"] = datetime.now().isoformat(timespec="milliseconds")
             sampler.start()
             # 8) 按 Case 类型执行正式压测（官方 CLI / 质量题集 / 统一 SSE 客户端）
             try:
                 if case.official:
+                    progress_log(a, "  [Official benchmark] See client.log for live output")
                     cmd = official_command(a, case, out, url)
                     manifest["client_cmd"] = cmd
                     with (out / "client.log").open("w", encoding="utf-8") as log:
@@ -278,19 +330,33 @@ def run(a, case, rep, project):
                     result = {"requests": a.requests, "errors": max(0, a.requests - completed),
                               "mismatches": sum(n > 0 and n != 128 for n in lengths)}
                 elif case.quality:
+                    progress_log(a, "  [Quality] Running fixed tasks...")
                     cmd = [sys.executable, str(ROOT / "scripts/quality.py"), "--model", str(a.model),
                            "--port", str(a.port), "--output", str(out / "quality")]
                     manifest["client_cmd"] = cmd
                     subprocess.run(cmd, check=True, timeout=a.run_timeout)
                     quality_rows = read(out / "quality/quality.json")["cases"]
-                    result = {"requests": len(quality_rows), "errors": sum(bool(r["error"]) for r in quality_rows),
+                    result = {"requests": len(quality_rows), "errors": sum(bool(r.get("error")) for r in quality_rows),
                               "mismatches": 0}
                 else:
                     mode = "trace" if case.trace else "rate" if case.rate else "closed"
                     async def measure():
                         return await asyncio.wait_for(benchmark(rows, out / "requests.jsonl", url,
                             case.concurrency, mode, case.rate), timeout=a.run_timeout)
-                    result = asyncio.run(measure())
+                    progress_done = threading.Event()
+                    watcher = None
+                    if not a.no_progress:
+                        watcher = threading.Thread(
+                            target=watch_requests,
+                            args=(out / "requests.jsonl", len(rows), progress_done),
+                            daemon=True)
+                        watcher.start()
+                    try:
+                        result = asyncio.run(measure())
+                    finally:
+                        progress_done.set()
+                        if watcher:
+                            watcher.join(timeout=3)
                 manifest.update(result)
                 manifest["status"] = "degraded" if result["errors"] or result["mismatches"] else "ok"
             finally:
@@ -305,6 +371,7 @@ def run(a, case, rep, project):
         manifest.update(status="interrupted", error="KeyboardInterrupt")
         raise
     finally:
+        progress_log(a, "  [Cleanup] Stopping server and GPU monitor...")
         # 9) 无论成功与否，确保停止服务与 GPU 监控进程，并落盘最终 manifest.json
         try:
             # nsys profile 需要 SIGINT 才会正常刷出 .nsys-rep 文件
@@ -345,6 +412,7 @@ def main():
     p.add_argument("--run-timeout", type=int, default=1800, help="单次压测超时时间（秒）")
     p.add_argument("--continue-on-failure", action="store_true", help="某个 Case 失败时继续执行后续 Case")
     p.add_argument("--dry-run", action="store_true", help="仅打印展开后的命令，不实际启动服务（可在 Windows 预检）")
+    p.add_argument("--no-progress", action="store_true", help="关闭新增进度日志与请求监控")
     a = p.parse_args()
     if a.requests is None:
         a.requests = 4 if a.suite == "smoke" else 100
@@ -380,13 +448,26 @@ def main():
     if any(c.profile for c in cases) and not shutil.which("nsys"):
         p.error("Install Nsight Systems CLI (nsys) for p2-profile")
     project = a.project or ("project2" if a.suite.startswith("p2-") else "project1")
-    failures = 0
+    failures = completed = 0
+    total = len(cases) * a.repeats
+    started = time.monotonic()
+    progress_log(a, f"[{a.engine}] suite={a.suite} cases={len(cases)} repeats={a.repeats} total={total}")
     for rep in range(1, a.repeats + 1):
         for case in cases:
-            if not run(a, case, rep, project):
-                failures += 1
-                if not a.continue_on_failure:
-                    raise SystemExit(1)
+            progress_log(a, f"[{a.engine}] Run {completed + 1}/{total} "
+                         f"case={case.name} workload={case.workload} "
+                         f"concurrency={case.concurrency} repeat={rep}/{a.repeats}")
+            ok = run(a, case, rep, project)
+            completed += 1
+            failures += not ok
+            elapsed = time.monotonic() - started
+            filled = int(24 * completed / total)
+            bar = "#" * filled + "-" * (24 - filled)
+            progress_log(a, f"[{a.engine}] [{bar}] {completed}/{total} "
+                         f"ok={completed - failures} failed={failures} elapsed={elapsed:.1f}s "
+                         f"ETA~{elapsed / completed * (total - completed):.1f}s")
+            if not ok and not a.continue_on_failure:
+                raise SystemExit(1)
     raise SystemExit(bool(failures))
 
 

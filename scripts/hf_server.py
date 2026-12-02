@@ -23,6 +23,7 @@ def create_app(path):
     from transformers import AutoModelForCausalLM, AutoTokenizer, TextIteratorStreamer
 
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True)
+    vocab_size = len(tokenizer)
     model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16, local_files_only=True).to("cuda").eval()
     app = FastAPI()
     fifo = asyncio.Lock()  # FIFO 串行锁：同一时间仅允许一个请求进入 GPU 推理
@@ -59,7 +60,7 @@ def create_app(path):
         if isinstance(ids, str):
             ids = tokenizer.encode(ids, add_special_tokens=False)
         if (not isinstance(ids, list) or not ids or
-                any(type(i) is not int or not 0 <= i < len(tokenizer) for i in ids) or
+                any(type(i) is not int or not 0 <= i < vocab_size for i in ids) or
                 type(limit) is not int or not 0 < limit <= CONTEXT - len(ids)):
             raise HTTPException(400, "Invalid token IDs or context length")
 
