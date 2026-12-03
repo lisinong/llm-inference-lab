@@ -170,6 +170,50 @@ def stop(proc, graceful_signal=signal.SIGTERM):
     proc.wait()
 
 
+def run_signature(suite, engine, model_asset, case_dict, rep, requests):
+    """构造用于 --resume 断点续跑去重的稳定签名（基于配置而非目录路径）。"""
+    req_key = None if case_dict.get("quality") else requests
+    return json.dumps(
+        {
+            "suite": suite,
+            "engine": engine,
+            "model": model_asset,
+            "case": case_dict,
+            "rep": rep,
+            "requests": req_key,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+
+
+def completed_ok_runs(raw_dir):
+    """扫描 results/<project>/raw/*/manifest.json，返回所有 status=='ok' 的运行签名 -> run_id 映射。"""
+    matched = {}
+    if not raw_dir.is_dir():
+        return matched
+    for manifest_path in sorted(raw_dir.glob("*/manifest.json")):
+        try:
+            data = read(manifest_path)
+        except (OSError, ValueError):
+            continue
+        if data.get("status") != "ok":
+            continue
+        case_dict = data.get("case")
+        if not isinstance(case_dict, dict):
+            continue
+        sig = run_signature(
+            data.get("suite"),
+            data.get("engine"),
+            data.get("model"),
+            case_dict,
+            data.get("rep"),
+            data.get("requests"),
+        )
+        matched[sig] = data.get("run_id") or manifest_path.parent.name
+    return matched
+
+
 def progress_log(a, message):
     """进度日志不参与 SSE 请求处理；可通过 --no-progress 关闭。"""
     if not a.no_progress:
@@ -230,7 +274,8 @@ def run(a, case, rep, project):
     manifest = {"run_id": run_id, "started_utc": now.isoformat(), "suite": a.suite, "engine": a.engine,
                 "model_path": str(a.model), "model": read(a.model / "asset.json"), "dtype": "bfloat16",
                 "suite_args": sys.argv[1:], "case": asdict(case), "rep": rep, "gpu_index": a.gpu,
-                "ttft_slo_ms": a.ttft_slo, "tpot_slo_ms": a.tpot_slo, "server_cmd": server_cmd,
+                "ttft_slo_ms": a.ttft_slo, "tpot_slo_ms": a.tpot_slo,
+                "request_timeout_s": a.request_timeout, "server_cmd": server_cmd,
                 "requests": a.requests, "status": "starting"}
     dump(out / "manifest.json", manifest)
     server = monitor = sampler = None
@@ -342,7 +387,7 @@ def run(a, case, rep, project):
                     mode = "trace" if case.trace else "rate" if case.rate else "closed"
                     async def measure():
                         return await asyncio.wait_for(benchmark(rows, out / "requests.jsonl", url,
-                            case.concurrency, mode, case.rate), timeout=a.run_timeout)
+                            case.concurrency, mode, case.rate, timeout=a.request_timeout), timeout=a.run_timeout)
                     progress_done = threading.Event()
                     watcher = None
                     if not a.no_progress:
@@ -410,7 +455,9 @@ def main():
     p.add_argument("--tpot-slo", type=float, default=80, help="Goodput 计算的 TPOT SLO 阈值（ms/token）")
     p.add_argument("--startup-timeout", type=int, default=420, help="服务启动就绪超时时间（秒）")
     p.add_argument("--run-timeout", type=int, default=1800, help="单次压测超时时间（秒）")
+    p.add_argument("--request-timeout", type=float, default=600, help="单条请求 HTTP 超时时间（秒）")
     p.add_argument("--continue-on-failure", action="store_true", help="某个 Case 失败时继续执行后续 Case")
+    p.add_argument("--resume", action="store_true", help="断点续跑：自动跳过 results/<project>/raw 下已完成(status=ok)的同配置运行")
     p.add_argument("--dry-run", action="store_true", help="仅打印展开后的命令，不实际启动服务（可在 Windows 预检）")
     p.add_argument("--no-progress", action="store_true", help="关闭新增进度日志与请求监控")
     a = p.parse_args()
@@ -420,7 +467,7 @@ def main():
         a.repeats = 1 if a.suite in ("smoke", "quality", "p2-profile") else 3
     if (a.suite.startswith("p2-") and a.engine != "vllm" or not 0 < a.port <= 65535 or a.gpu < 0 or
             min(a.requests, a.repeats, a.startup_timeout, a.run_timeout) < 1 or
-            any(not 0 < value < math.inf for value in [a.ttft_slo, a.tpot_slo, *(a.rps or [])])):
+            any(not 0 < value < math.inf for value in [a.ttft_slo, a.tpot_slo, a.request_timeout, *(a.rps or [])])):
         p.error("Invalid engine, port, request/repeat count, timeout, or SLO/RPS")
     if any(not re.fullmatch(r"[A-Za-z0-9_]+", name) for name in a.backend):
         p.error("Backend names must contain letters, digits, or underscores")
@@ -448,24 +495,43 @@ def main():
     if any(c.profile for c in cases) and not shutil.which("nsys"):
         p.error("Install Nsight Systems CLI (nsys) for p2-profile")
     project = a.project or ("project2" if a.suite.startswith("p2-") else "project1")
-    failures = completed = 0
+    prior_ok = {}
+    model_asset = None
+    if a.resume:
+        model_asset = read(a.model / "asset.json")
+        prior_ok = completed_ok_runs(ROOT / "results" / project / "raw")
+    failures = completed = skipped = executed = 0
     total = len(cases) * a.repeats
     started = time.monotonic()
-    progress_log(a, f"[{a.engine}] suite={a.suite} cases={len(cases)} repeats={a.repeats} total={total}")
+    progress_log(a, f"[{a.engine}] suite={a.suite} cases={len(cases)} repeats={a.repeats} total={total}"
+                 + (" (resume enabled)" if a.resume else ""))
     for rep in range(1, a.repeats + 1):
         for case in cases:
+            if a.resume:
+                expected_reqs = 8 if case.profile else a.requests
+                sig = run_signature(a.suite, a.engine, model_asset, asdict(case), rep, expected_reqs)
+                if sig in prior_ok:
+                    completed += 1
+                    skipped += 1
+                    progress_log(a, f"[{a.engine}] Skip {completed}/{total} "
+                                 f"case={case.name} workload={case.workload} "
+                                 f"concurrency={case.concurrency} repeat={rep}/{a.repeats} "
+                                 f"(matched {prior_ok[sig]})")
+                    continue
             progress_log(a, f"[{a.engine}] Run {completed + 1}/{total} "
                          f"case={case.name} workload={case.workload} "
                          f"concurrency={case.concurrency} repeat={rep}/{a.repeats}")
             ok = run(a, case, rep, project)
             completed += 1
+            executed += 1
             failures += not ok
             elapsed = time.monotonic() - started
             filled = int(24 * completed / total)
             bar = "#" * filled + "-" * (24 - filled)
+            eta = f"{elapsed / executed * (total - completed):.1f}s" if executed else "n/a"
             progress_log(a, f"[{a.engine}] [{bar}] {completed}/{total} "
-                         f"ok={completed - failures} failed={failures} elapsed={elapsed:.1f}s "
-                         f"ETA~{elapsed / completed * (total - completed):.1f}s")
+                         f"ok={completed - failures - skipped} skipped={skipped} failed={failures} "
+                         f"elapsed={elapsed:.1f}s ETA~{eta}")
             if not ok and not a.continue_on_failure:
                 raise SystemExit(1)
     raise SystemExit(bool(failures))

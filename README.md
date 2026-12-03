@@ -203,55 +203,73 @@ CUDA_VISIBLE_DEVICES=0 $PY scripts/hf_offline.py --model "$MODEL" \
   --workload "$WL/i128-o128.jsonl" \
   --output "results/project1/raw/offline-$(date -u +%Y%m%dT%H%M%S%N)"
 
-# 2) P1-02 A/B：核心并发对比
-bash scripts/run_suite.sh p1-core
-# 若某一引擎已跑完，可通过 ENGINES 跳过继续跑剩余引擎：
-ENGINES="vllm sglang" bash scripts/run_suite.sh p1-core
+# 2) P1-02 A/B：核心并发对比（推荐口径：hf 重复 1 次，vllm/sglang 重复 3 次，均支持 --resume 断点续跑）
+ENGINES="hf" REQUESTS=100 REPEATS=1 bash scripts/run_suite.sh p1-core --resume
+ENGINES="vllm sglang" REQUESTS=100 REPEATS=3 bash scripts/run_suite.sh p1-core --resume
 
-# 3) 单独运行其他项目一套件
-bash scripts/run_suite.sh p1-length
-bash scripts/run_suite.sh p1-mixed
-bash scripts/run_suite.sh p1-rate --rps 1 2 4
-bash scripts/run_suite.sh p1-cache
-bash scripts/run_suite.sh p1-4b        # 需先下载 4B 模型并生成 workloads/qwen3-4b
+# 3) 单独运行后续各项目一套件（同样采用 hf 1 次 + vllm/sglang 3 次）
+# P1-02 C/D：输入/输出长度扫描
+ENGINES="hf" REPEATS=1 bash scripts/run_suite.sh p1-length --resume
+ENGINES="vllm sglang"  REPEATS=3 bash scripts/run_suite.sh p1-length --resume
 
-# 4) 顺序串跑多个套件（单卡需串行，不可并行）
-for s in p1-core p1-length p1-mixed p1-cache; do
-  bash scripts/run_suite.sh "$s" || break
+# P1-02 E：多长度混合 trace 回放
+ENGINES="hf" REPEATS=1 bash scripts/run_suite.sh p1-mixed --resume
+ENGINES="vllm sglang"  REPEATS=3 bash scripts/run_suite.sh p1-mixed --resume
+
+# P1-02 F：按到达率压测（--rps 按实测容量调整，此处 1 2 4 为示例）
+ENGINES="hf"  REPEATS=1 bash scripts/run_suite.sh p1-rate --rps 1 2 4 --resume
+ENGINES="vllm sglang"  REPEATS=3 bash scripts/run_suite.sh p1-rate --rps 1 2 4 --resume
+
+# P1-03：前缀缓存对比（仅 vllm 与 sglang，各重复 3 次）
+ REPEATS=3 bash scripts/run_suite.sh p1-cache --resume
+
+# P1-02 G：4B 迁移复验（需先下载 4B 模型并生成 workloads/qwen3-4b）
+ENGINES="hf" REQUESTS=100 REPEATS=1 bash scripts/run_suite.sh p1-4b --resume
+ENGINES="vllm sglang" REQUESTS=100 REPEATS=3 bash scripts/run_suite.sh p1-4b --resume
+
+# 4) 一键顺序串跑后续核心套件（单卡需串行，不可并行）
+for s in p1-length p1-mixed; do
+  ENGINES="hf" REQUESTS=100 REPEATS=1 bash scripts/run_suite.sh "$s" --resume || break
+  ENGINES="vllm sglang" REQUESTS=100 REPEATS=3 bash scripts/run_suite.sh "$s" --resume || break
 done
+REQUESTS=100 REPEATS=3 bash scripts/run_suite.sh p1-cache --resume
 ```
 
 > **常用环境变量覆盖**（适用于 `run_suite.sh`）：
-> - `ENGINES="hf vllm sglang"`：自定义要跑的引擎列表（适合断点续跑）。
-> - `REQUESTS=200` / `REPEATS=3` / `RUN_TIMEOUT=1800`：覆盖请求条数、重复次数或单次压测超时（秒）。
+> - `ENGINES="hf vllm sglang"`：自定义要跑的引擎列表（适合拆分 `hf` 与 `vllm sglang` 的重复次数或断点续跑）。
+> - `REQUESTS=100` / `REPEATS=3` / `RUN_TIMEOUT=1800`：覆盖请求条数、重复次数或单次压测超时（秒）；`run_experiments.py` 默认单条请求超时为 `--request-timeout 600` 秒。
 > - `MODEL=...` / `WL=...`：显式指定模型快照与工作负载目录。
 > - `SAVE_LOG=0` / `LOG_DIR=logs`：控制是否自动落盘日志与日志目录；后台重定向运行时建议附加 `--no-progress` 或直接依赖内置日志落盘。
 
 #### 方式 B：直接调用 `scripts/run_experiments.py`
 
 ```bash
-# 核心并发对比（将 p1-core 替换为 p1-length / p1-mixed / p1-cache 等即可运行其他套件）
-for engine in hf vllm sglang; do
+# 核心并发对比（将 p1-core 替换为 p1-length / p1-mixed / p1-4b 即可运行其他三框架套件）
+$PY scripts/run_experiments.py p1-core --engine hf --model "$MODEL" \
+  --workloads "$WL" --requests 100 --repeats 1 --resume
+for engine in vllm sglang; do
   $PY scripts/run_experiments.py p1-core --engine "$engine" --model "$MODEL" \
-    --workloads "$WL" --requests 200 --repeats 3 || break
+    --workloads "$WL" --requests 100 --repeats 3 --resume || break
 done
 
 # 按到达率压测（需加 --rps）
-for engine in hf vllm sglang; do
+$PY scripts/run_experiments.py p1-rate --engine hf --model "$MODEL" \
+  --workloads "$WL" --requests 100 --repeats 1 --rps 1 2 4 --resume
+for engine in vllm sglang; do
   $PY scripts/run_experiments.py p1-rate --engine "$engine" --model "$MODEL" \
-    --workloads "$WL" --requests 200 --repeats 3 --rps 1 2 4 || break
+    --workloads "$WL" --requests 100 --repeats 3 --rps 1 2 4 --resume || break
 done
 
 # 前缀缓存对比（仅 vllm 与 sglang）
 for engine in vllm sglang; do
   $PY scripts/run_experiments.py p1-cache --engine "$engine" --model "$MODEL" \
-    --workloads "$WL" --requests 200 --repeats 3 || break
+    --workloads "$WL" --requests 100 --repeats 3 --resume || break
 done
 ```
 
 > **说明**：
+> - **重复次数口径**：`hf` 在线基线（`hf_server.py`）仅含 1 个 GPU worker 串行执行 `generate()`，单轮耗时较长且与现代引擎呈数量级差异，推荐 `REPEATS=1`；`vllm` 与 `sglang` 保持 `REPEATS=3` 以评估稳定性（报告中如实注明即可）。
 > - `run_experiments.py` 默认输出阶段状态（`[Preflight]` / `[Startup]` / `[Ready]` / `[warmup]` / `[Measurement]` / `[Cleanup]`）、每 2 秒刷新的请求进度条以及整体套件进度条与 `ETA`；如需精简日志可传 `--no-progress`。
-> - `hf` 在线基线（`hf_server.py`）仅含 1 个 GPU worker，串行执行 `generate()`，用于凸显现代引擎 Continuous Batching 的收益。
 > - `p1-4b` 复验时，需先执行 `$PY scripts/download_assets.py --model 4B` 并重新调用 `prepare_workloads.py` 生成匹配 4B tokenizer 的负载。
 > - `quality` 套件可随时对任意已安装引擎单独执行；功能通过与题目答对率分别记录。
 

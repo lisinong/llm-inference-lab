@@ -88,7 +88,7 @@ async def request(client, url, row, slot, epoch, scheduled, fixed):
             "text": "".join(parts)}
 
 
-async def benchmark(rows, output, url, concurrency, mode, rps=None, timeout=180, fixed=True):
+async def benchmark(rows, output, url, concurrency, mode, rps=None, timeout=600, fixed=True):
     """并发调度整批工作负载请求，并将每条结果逐行追加写入 output（JSONL）。"""
     import httpx
 
@@ -135,7 +135,7 @@ def main():
     p.add_argument("--concurrency", type=int, default=1, help="最大并发请求数")
     p.add_argument("--mode", choices=["closed", "rate", "trace"], default="closed", help="发压模式")
     p.add_argument("--rps", type=float, help="rate 模式下的泊松到达速率（req/s）")
-    p.add_argument("--timeout", type=float, default=180, help="单请求 HTTP 超时时间（秒）")
+    p.add_argument("--timeout", type=float, default=600, help="单请求 HTTP 超时时间（秒）")
     p.add_argument("--natural", action="store_true", help="允许遇到 EOS 自然停止（默认强制生成满 max_tokens）")
     a = p.parse_args()
     if a.concurrency < 1 or not 0 < a.port <= 65535 or not 0 < a.timeout < math.inf:

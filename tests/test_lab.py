@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,8 +17,9 @@ from bench_client import benchmark
 from common import dump, load_workload
 from hf_offline import kv_estimate
 from make_workload import make_rows
-from matrix import matrix
-from run_experiments import SUITES, engine_bin_dir, official_command, server_command
+from matrix import Case, matrix
+from run_experiments import (SUITES, completed_ok_runs, engine_bin_dir, official_command,
+                             run_signature, server_command)
 
 
 def make_rows_fixture(count=8, prefix=24, proportion=.5):
@@ -168,6 +170,34 @@ class Contracts(unittest.TestCase):
             self.assertIn("HTTP 500", by_id[7]["error"])
             self.assertIn("Incomplete SSE", by_id[8]["error"])
             self.assertTrue(by_id[9]["length_mismatch"])
+
+    def test_resume_matches_only_completed_ok_runs(self):
+        model_asset = {"repo": "Qwen/Qwen3-1.7B", "revision": "rev1"}
+        case_ok = Case("concurrency", "i512-o128", 32)
+        case_deg = Case("concurrency", "i512-o128", 64)
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
+            raw = Path(tmp) / "raw"
+            (raw / "run-ok").mkdir(parents=True)
+            (raw / "run-deg").mkdir(parents=True)
+            dump(raw / "run-ok" / "manifest.json", {
+                "run_id": "run-ok", "suite": "p1-core", "engine": "hf",
+                "model": model_asset, "case": asdict(case_ok), "rep": 1,
+                "requests": 100, "status": "ok",
+            })
+            dump(raw / "run-deg" / "manifest.json", {
+                "run_id": "run-deg", "suite": "p1-core", "engine": "hf",
+                "model": model_asset, "case": asdict(case_deg), "rep": 1,
+                "requests": 100, "status": "degraded",
+            })
+            found = completed_ok_runs(raw)
+            self.assertEqual("run-ok", found.get(
+                run_signature("p1-core", "hf", model_asset, asdict(case_ok), 1, 100)))
+            self.assertNotIn(
+                run_signature("p1-core", "hf", model_asset, asdict(case_deg), 1, 100), found)
+            self.assertNotIn(
+                run_signature("p1-core", "hf", model_asset, asdict(case_ok), 1, 200), found)
+            self.assertNotIn(
+                run_signature("p1-core", "hf", model_asset, asdict(case_ok), 2, 100), found)
 
 
 if __name__ == "__main__":
